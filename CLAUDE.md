@@ -1,13 +1,13 @@
-# Ending Homelessness in Communities Fund — Grant Management System
+# Grants Platform
 
 ## Project Overview
 
-A web-based grant management system for the **Ending Homelessness in Communities Fund (EHCF)** administered by MHCLG. Two user types:
+A web-based grant management platform for MHCLG. Supports multiple grant programmes. Two user types:
 
-- **Applicants**: Voluntary, community, and faith sector (VCFS) organisations applying for grant funding
+- **Applicants**: Organisations applying for grant funding
 - **Assessors**: Department staff reviewing, scoring, and making funding decisions
 
-Grant details: £37 million over 3 years (2026–2029). Applications assess organisations on 7 weighted criteria scored 0–3.
+Application form sections, assessment criteria, and eligibility rules are data-driven per programme — designed so a no-code form builder can be added later without structural changes.
 
 ---
 
@@ -62,37 +62,55 @@ requirements.txt
 
 ## Data Model (key tables)
 
+### `programmes`
+- id, name, slug, description
+- total_budget, currency
+- eligibility_rules (JSONB — evaluated at runtime, not hardcoded in forms)
+- active (bool)
+
+### `form_fields`
+- id, programme_id (FK)
+- key (e.g. `proposal_part1`)
+- label, hint
+- field_type (text | textarea | radio | checkboxes | file)
+- options (JSONB — for radio/checkboxes choices)
+- order, required (bool)
+- step (integer — which page of the multi-step form this appears on)
+
+### `assessment_criteria`
+- id, programme_id (FK)
+- key (e.g. `proposal2`)
+- label, hint
+- weight (integer — percentage, must sum to 100 per programme)
+- order
+
 ### `organisations`
-- id, name, charity_number, org_type (charity/CIO/CIC/etc)
-- annual_income, years_serving_homeless
+- id, name, charity_number, org_type
+- annual_income, years_experience
 - contact_name, contact_email, address
 
 ### `applications`
-- id, org_id, status (draft | submitted | under_review | approved | rejected)
-- funding_type (revenue | capital | both)
-- revenue_amount_requested, capital_amount_requested
-- local_authority_area, la_endorsement_confirmed
+- id, programme_id (FK), org_id (FK)
+- status (draft | submitted | under_review | approved | rejected)
+- responses (JSONB — keyed by `form_field.key`)
+- amount_requested
 - submitted_at
 
-### `application_sections` (JSON fields per section)
-- skills_and_experience
-- proposal_part1 (challenges + local evidence)
-- proposal_part2 (project description)
-- deliverability_part1 (milestones + governance)
-- deliverability_part2 (risk register)
-- cost_and_value (budget narrative)
-- outcomes_and_impact
-
 ### `documents`
-- id, application_id, type (budget_excel | project_plan | la_letter | risk_register | other)
+- id, application_id (FK)
+- field_key (matches a `form_field.key` of type `file`)
 - storage_path, filename, uploaded_at
 
 ### `assessments`
-- id, application_id, assessor_id
-- scores: { skills: 0-3, proposal1: 0-3, proposal2: 0-3, deliverability1: 0-3, deliverability2: 0-3, cost: 0-3, outcomes: 0-3 }
+- id, application_id (FK), assessor_id (FK)
 - weighted_total (calculated)
 - recommendation (fund | reject | refer)
-- notes, completed_at
+- completed_at
+
+### `assessment_scores`
+- id, assessment_id (FK), criterion_id (FK to `assessment_criteria`)
+- score (0–3)
+- notes (mandatory)
 
 ### `users`
 - id, email, role (applicant | assessor | admin)
@@ -102,33 +120,27 @@ requirements.txt
 
 ## Scoring Logic
 
-Weighted scoring out of 300:
-
-| Criterion | Weight | Max raw score | Weighted max |
-|---|---|---|---|
-| Skills and experience | 10% | 3 | 30 |
-| Proposal Part 1 | 10% | 3 | 30 |
-| Proposal Part 2 | 30% | 3 | 90 |
-| Deliverability Part 1 | 25% | 3 | 75 |
-| Deliverability Part 2 | 5% | 3 | 15 |
-| Cost and value | 10% | 3 | 30 |
-| Outcomes and impact | 10% | 3 | 30 |
+Criteria and weights are loaded from the `assessment_criteria` table at runtime — not hardcoded. Maximum possible score is always 300 (scores 0–3 × weights that sum to 100).
 
 **Auto-reject rule**: any criterion scoring 0 → application rejected regardless of total.
 
 ```python
 # scoring.py
-WEIGHTS = {
-    "skills": 10, "proposal1": 10, "proposal2": 30,
-    "deliverability1": 25, "deliverability2": 5,
-    "cost": 10, "outcomes": 10
-}
+def calculate_weighted_score(scores_by_criterion_id: dict, criteria: list) -> int:
+    """
+    scores_by_criterion_id: {criterion.id: score (0-3)}
+    criteria: list of AssessmentCriteria ORM objects with .id and .weight
+    """
+    return sum(
+        scores_by_criterion_id.get(c.id, 0) * c.weight
+        for c in criteria
+    )
 
-def calculate_weighted_score(scores: dict) -> int:
-    return sum(scores[k] * w for k, w in WEIGHTS.items())
-
-def has_auto_reject(scores: dict) -> bool:
-    return any(v == 0 for v in scores.values())
+def has_auto_reject(scores_by_criterion_id: dict, criteria: list) -> bool:
+    return any(
+        scores_by_criterion_id.get(c.id, 0) == 0
+        for c in criteria
+    )
 ```
 
 ---
@@ -136,30 +148,39 @@ def has_auto_reject(scores: dict) -> bool:
 ## Key User Flows
 
 ### Applicant Flow
-1. **Eligibility checker** — gate on: England-based, VCFS org type, income ≤ £5m, ≥ 3 years experience
+1. **Eligibility checker** — questions and rules loaded from `programme.eligibility_rules` JSONB
 2. **Register** — email/password via Flask-Login + Flask-Bcrypt, create org profile
-3. **Multi-step application form** — save as draft at each step, validation per section
-4. **Document upload** — budget (Excel), project plan, LA support letter, risk register
+3. **Multi-step application form** — steps and fields loaded from `form_fields` table, rendered via GOV.UK Jinja macros (not WTForms), responses saved to `applications.responses` JSONB
+4. **Document upload** — triggered by any `form_field` of `field_type = file`
 5. **Review & submit** — read-only summary, confirm and submit (cannot withdraw after)
 6. **Status tracking** — dashboard showing: submitted → under review → outcome
 
 ### Assessor Flow
-1. **Application list** — filter by status, local authority area, funding type, score
-2. **Application detail** — side-by-side: applicant answers + scoring form
-3. **Score each criterion** — 0–3 per criterion with mandatory justification notes
+1. **Application list** — filter by programme, status, score
+2. **Application detail** — side-by-side: applicant responses + scoring form
+3. **Score each criterion** — criteria loaded from `assessment_criteria` table; score 0–3 with mandatory notes per criterion
 4. **Flag for moderation** — if borderline or conflicted
-5. **Funding allocation dashboard** — ranked list, running total against £37m budget
+5. **Funding allocation dashboard** — ranked list, running total against `programme.total_budget`
 
 ---
 
-## Eligibility Rules (enforce at form entry)
+## Eligibility Rules
 
-- `org_type` must be one of: charity, CIO, CIC, community_benefit_society, parochial_church_council
-- `annual_income` ≤ £5,000,000
-- `years_serving_homeless` ≥ 3
-- `operates_in_england` = true
-- LA endorsement letter required before submission
-- Capital funding: year 1 readiness checklist (planning permission, tenure, contractor)
+Rules are stored as JSONB on `programmes.eligibility_rules` and evaluated at runtime — not hardcoded in WTForms validators. This keeps them changeable per programme and extensible to a future admin UI.
+
+Example structure (EHCF):
+```json
+{
+  "rules": [
+    {"field": "org_type", "operator": "in", "value": ["charity", "CIO", "CIC", "community_benefit_society", "parochial_church_council"]},
+    {"field": "annual_income", "operator": "lte", "value": 5000000},
+    {"field": "years_experience", "operator": "gte", "value": 3},
+    {"field": "operates_in_england", "operator": "eq", "value": true}
+  ]
+}
+```
+
+A small `check_eligibility(org, rules)` function evaluates these at the eligibility checker step and before submission.
 
 ---
 
@@ -259,21 +280,26 @@ Download `govuk-frontend.min.css` and `govuk-frontend.min.js` from the [GOV.UK F
 
 ---
 
+## WTForms Usage Boundaries
+
+WTForms is used **only** for forms with static, known-at-build-time fields:
+- Login / registration
+- Assessor scoring (always the same shape: score + notes per criterion)
+
+**Do not use WTForms for application form sections.** Those fields are dynamic (defined in `form_fields` table) and must be rendered directly via GOV.UK Jinja macros. This keeps the door open for a no-code form builder without requiring structural changes.
+
+---
+
+## Seed Data (for hackathon)
+
+Populate `programmes`, `form_fields`, and `assessment_criteria` via a `seed.py` script using EHCF as the first programme. This proves out the data-driven approach without needing an admin UI on day one. See `refs/ehcf-prospectus.md` for the source data.
+
+---
+
 ## Environment Variables
 
 ```
 FLASK_SECRET_KEY=
-DATABASE_URL=postgresql://user:pass@localhost/ehcf
+DATABASE_URL=postgresql://user:pass@localhost/grants_platform
 UPLOAD_FOLDER=uploads/       # or S3 bucket name
 ```
-
----
-
-## Grant Context
-
-- **Fund**: Ending Homelessness in Communities Fund (EHCF)
-- **Administrator**: Ministry of Housing, Communities & Local Government (MHCLG)
-- **Total pot**: £37 million over 3 years
-- **Per-award range**: £50k–£200k/year revenue; £50k–£200k capital (year 1 or 2 only)
-- **Contact**: ehcf@communities.gov.uk
-- **Prospectus**: https://www.gov.uk/guidance/ending-homelessness-in-communities-fund-prospectus
